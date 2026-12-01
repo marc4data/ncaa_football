@@ -23,6 +23,8 @@ THE FAMILIES, and where each comes from:
     talent               `staging.stg_team_talent` — one number per team per season; 0 where
                          absent, which is the pack's own convention (its minimum is 0)
     Elo                  `staging.stg_games.home_pregame_elo` / `away_pregame_elo` — pre-game by name
+                         where CFBD leaves it blank, `fill_missing_elo` fills it from the team's last
+                         FBS-vs-FBS postgame Elo this season, and says so (cfdb-wtc-R-2601)
 
 OPPONENT ADJUSTMENT. For each target week, one ridge fit per stat over every prior team-game in the
 season (FCS included — more games connect more of the league):
@@ -75,7 +77,7 @@ QUERIES = {
     "games": """select game_id, season, week, start_date, is_neutral_site, home_team, away_team,
                        home_conference, away_conference,
                        home_classification, away_classification, home_points, away_points,
-                       home_pregame_elo, away_pregame_elo
+                       home_pregame_elo, away_pregame_elo, home_postgame_elo, away_postgame_elo
                 from staging.stg_games where season = any(%(s)s) and season_type = 'regular'""",
     "advanced": """select game_id, team, opponent, {cols}
                    from staging.stg_game_team_advanced where season = any(%(s)s) and season_type = 'regular'""",
@@ -119,6 +121,58 @@ def coerce(frames: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
     if "games" in frames:
         frames["games"]["start_date"] = pd.to_datetime(frames["games"]["start_date"], utc=True)
     return frames
+
+
+# ---------------------------------------------------------------- a blank pre-game Elo (cfdb-wtc-R-2601)
+
+def _elo_chain(games: pd.DataFrame) -> pd.DataFrame:
+    """CFBD's Elo chain, one row per team-game: completed FBS-vs-FBS games with a postgame Elo.
+
+    The chain runs through FBS-vs-FBS games ONLY. An FBS team's Elo in a game against an FCS team is
+    a separate figure that never moves and never feeds the next game (Akron 2023: 1268, then 1094/1094
+    vs Morgan State, then 1268). On this chain, pregame = the team's previous postgame for 15,181 of
+    15,201 in-season team-games 2016–2026 (cfdb-wtc-R-2580); across a season boundary it holds for 8
+    of 1,436, because CFBD regresses ratings between seasons.
+    """
+    fbs = games[(games["home_classification"] == "fbs") & (games["away_classification"] == "fbs")
+                & games["home_points"].notna()]
+    sides = [fbs[["game_id", "season", "start_date", f"{s}_team", f"{s}_postgame_elo"]]
+             .set_axis(["source_game_id", "season", "source_start", "team", "elo"], axis=1)
+             for s in ("home", "away")]
+    return pd.concat(sides, ignore_index=True).dropna(subset=["elo"])
+
+
+def fill_missing_elo(games: pd.DataFrame):
+    """Fill a BLANK pregame Elo, on an FBS-vs-FBS game, from the same team's postgame Elo in its most
+    recent completed FBS-vs-FBS game of the SAME season that kicked off BEFORE this one.
+
+    Never overwrites a value CFBD published. Never reads a later game, an FCS game or last season;
+    a blank it cannot fill stays blank, so `weekly.refuse_nulls` still refuses. Returns the frame and
+    one row per fill (game id, side, team, value, source game id) for the caller to print.
+    """
+    games = games.copy()
+    fill_cols = ["game_id", "side", "team", "elo", "source_game_id"]
+    if not {"home_postgame_elo", "away_postgame_elo"} <= set(games.columns):
+        return games, pd.DataFrame(columns=fill_cols)
+    chain = _elo_chain(games).sort_values("source_start")
+    is_fbs = (games["home_classification"] == "fbs") & (games["away_classification"] == "fbs")
+    fills = []
+    for side in ("home", "away"):
+        blank = games[is_fbs & games[f"{side}_pregame_elo"].isna()]
+        if blank.empty:
+            continue
+        want = (blank[["game_id", "season", "start_date", f"{side}_team"]]
+                .rename(columns={f"{side}_team": "team"}).sort_values("start_date"))
+        found = pd.merge_asof(want, chain, left_on="start_date", right_on="source_start",
+                              by=["team", "season"], allow_exact_matches=False, direction="backward")
+        found = found.dropna(subset=["elo"])
+        if found.empty:
+            continue
+        games.loc[games["game_id"].isin(found["game_id"]), f"{side}_pregame_elo"] = (
+            games["game_id"].map(found.set_index("game_id")["elo"]))
+        fills.append(found.assign(side=side)[fill_cols])
+    out = pd.concat(fills, ignore_index=True) if fills else pd.DataFrame(columns=fill_cols)
+    return games, out.astype({"source_game_id": int}) if len(out) else out
 
 
 # ---------------------------------------------------------------- the point-in-time rule
