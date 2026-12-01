@@ -213,6 +213,10 @@ def main(argv=None) -> int:
     cur = conn.cursor()
     cur.execute(of.QUERIES["games"], {"s": history_seasons + [args.season]})
     games = of.coerce({"games": pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])})["games"]
+    games, fills = of.fill_missing_elo(games)
+    for f in fills.itertuples():
+        print(f"elo fill: game {f.game_id} {f.side} {f.team} = {f.elo:.0f} (postgame of game {f.source_game_id})")
+    print(f"elo fills: {len(fills)} (blank pregame Elo filled from the same season's FBS-vs-FBS chain)")
     lines = market_lines(conn, [args.season])
     conn.close()
 
