@@ -116,3 +116,23 @@ def test_the_registry_still_declares_games_fetchable_in_season():
     assert weeks, "no week in play — the fixture calendar is wrong"
     built = (weekly._requests_for_bucket(BUCKET_PREGAME, "2026", weeks))
     assert any(path == "games" and "week" not in params for path, params in built)
+
+
+def test_the_bowl_slate_is_fetched_while_the_calendar_still_says_regular():
+    """🚨 2026-12-10. The postseason must be asked for BEFORE the calendar's postseason week.
+
+    CFBD publishes bowl and playoff matchups in early December, while the week in play is
+    still the last `regular` week — and the calendar files the whole bowl season as one
+    postseason week that does not start until the following Saturday. When the season type
+    in play decided the request, 2026's postseason was fetched once (2026-08-15, empty) and
+    the site showed no bowl or playoff game at all.
+
+    ⚠️ Asserted on the REQUEST LIST for a REGULAR week, which is the case that failed — the
+    postseason-week case was already covered and was never the defect.
+    """
+    requests = _pregame_requests(season_type="regular", week="15")
+    for path in WHOLE_SEASON:
+        asked = {p["seasonType"] for pth, p in requests if pth == path}
+        assert asked == {"regular", "postseason"}, (
+            f"{path} in a regular week asks for {asked} — bowl matchups announced on "
+            f"Selection Sunday would stay invisible until the postseason week begins.")
