@@ -151,7 +151,26 @@ def _requests_for_bucket(bucket: str, season: str,
             # seasonType, but these endpoints are season-scoped and so must be asked for
             # each — otherwise every bowl and playoff game would be invisible to the
             # weekly refresh from December onward, while the DAG still reported success.
-            for season_type in {w["seasonType"] for w in weeks} | {"regular"}:
+            #
+            # 🚨 2026-12-10: AND FOR THE WHOLE-SEASON SCHEDULE ENDPOINTS, POSTSEASON ALWAYS.
+            # "The week in play decides" was right for ratings and cumulative stats and wrong
+            # for the SCHEDULE. Bowl and playoff matchups are published in early December,
+            # while the calendar still says the week in play is `regular` — and CFBD's own
+            # calendar files the entire bowl season as ONE postseason week starting the
+            # Saturday after the last regular week. So from Selection Sunday to that Saturday,
+            # no refresh asked for the postseason at all. Measured: raw.raw_games held 2026
+            # postseason exactly once, fetched 2026-08-15 when CFBD had nothing, while the
+            # regular payload was re-fetched 17 times; srv_game carried 0 postseason rows
+            # for 2026 against 54 and 86 for 2024 and 2025.
+            #
+            # Scoped to `weekly_whole_season` (games, games/media) — the endpoints whose
+            # freshness is already a whole-season question. Ratings and stats keep the
+            # week-decides rule (test_regular_season_weeks_do_not_request_postseason). Cost:
+            # two calls per pregame run; an empty postseason in September is a normal 200.
+            season_types = {w["seasonType"] for w in weeks} | {"regular"}
+            if endpoint.extra.get("weekly_whole_season"):
+                season_types.add("postseason")
+            for season_type in sorted(season_types):
                 out.append((endpoint.path, {"year": season, "seasonType": season_type}))
         elif endpoint.strategy == SEASON:
             out.append((endpoint.path, {"year": season}))
