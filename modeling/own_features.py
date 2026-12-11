@@ -107,7 +107,7 @@ def load_inputs(conn, seasons: Iterable[int] = SEASONS) -> Dict[str, pd.DataFram
 
 TEXT_COLUMNS = {"team", "opponent", "offense", "defense", "home_team", "away_team", "home_conference",
                 "away_conference", "home_classification", "away_classification", "start_date",
-                "is_neutral_site", "drive_result", "drive_id"}
+                "is_neutral_site", "drive_result", "drive_id", "season_type"}
 
 
 def coerce(frames: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:

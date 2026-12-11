@@ -52,6 +52,10 @@ from latest group by game_id
 """
 
 
+POSTSEASON_GAMES_SQL = of.QUERIES["games"].replace("season_type = 'regular'", "season_type = 'postseason'")
+assert "'postseason'" in POSTSEASON_GAMES_SQL, "own_features' games query changed shape; fix POSTSEASON_GAMES_SQL"
+
+
 class NullFeatureError(ValueError):
     """A feature the model reads is empty. Ridge would raise; a tree would not. We refuse either way."""
 
@@ -63,9 +67,32 @@ def market_lines(conn, seasons: Iterable[int]) -> pd.DataFrame:
     return out.astype({"id": int, "spread": float, "market_total": float, "providers": int})
 
 
+def postseason_as_next_week(games: pd.DataFrame, bowls: pd.DataFrame, season: int) -> pd.DataFrame:
+    """Append `season`'s bowl and playoff games, relabelled as the week after its last regular week.
+
+    WHY (2026-12-10). CFBD numbers the whole postseason as week 1, and every feature here is
+    point-in-time on `week` (`own_features.inputs_before`: same season, an EARLIER week, kicked off
+    before this week's first game). Labelled week 1, a bowl would see no in-season games at all, and
+    `target_games`' week-5 floor would drop it first anyway. Labelled last-regular-week + 1, it sees
+    the whole regular season through the conference championships, and nothing after its kickoff.
+
+    Marc chose (2026-12-10) to score bowls with the current model, trained on regular seasons only.
+    `season_type` and the real CFBD week are carried in `season_type` / `cfbd_week` so the export
+    writes what CFBD calls the game, not the label used to build its features.
+    """
+    regular = games.assign(season_type=games.get("season_type", "regular"))
+    if "cfbd_week" not in regular.columns:
+        regular = regular.assign(cfbd_week=regular["week"])
+    last = int(regular.loc[regular["season"] == season, "week"].max())
+    bowls = bowls[bowls["season"] == season].assign(season_type="postseason", cfbd_week=bowls["week"],
+                                                    week=last + 1)
+    return pd.concat([regular, bowls], ignore_index=True)
+
+
 def _meta(games: pd.DataFrame) -> pd.DataFrame:
     g = games.rename(columns={"game_id": "id", "is_neutral_site": "neutral_site"})
-    g = g.assign(season_type="regular", neutral_site=g["neutral_site"].fillna(False).astype(bool),
+    season_type = g["season_type"] if "season_type" in g.columns else "regular"
+    g = g.assign(season_type=season_type, neutral_site=g["neutral_site"].fillna(False).astype(bool),
                  margin=g["away_points"] - g["home_points"])
     return g[["id", "season", "season_type", "week", "start_date", "neutral_site", "home_team", "away_team",
               "home_conference", "away_conference", "home_points", "away_points", "margin"]]
@@ -168,17 +195,19 @@ def summary(scored: pd.DataFrame, by_week: bool = True) -> pd.DataFrame:
     return pd.DataFrame(parts + [one(scored).rename("all")])
 
 
-def output_name(season: int, week: int) -> str:
+def output_name(season: int, week: int, season_type: str = "regular") -> str:
+    if season_type == "postseason":
+        return f"cfdb_wtc_c1_own_{season}_postseason.csv"
     return f"cfdb_wtc_c1_own_{season}_week{week:02d}.csv"
 
 
-def write_week(scored: pd.DataFrame, season: int, week: int):
+def write_week(scored: pd.DataFrame, season: int, week: int, season_type: str = "regular"):
     """The 42-column export for an upcoming week; outcome columns blank. Never loaded anywhere."""
     from modeling.export import export_frame, write_export
     frame = export_frame(scored, scored["pred_margin"], scored["pred_total"], split="live",
                          model_name="cfdb_wtc_c1_own_features_tuned", model_family="linear_regression",
                          target="margin_and_total")
-    return write_export(frame, output_name(season, week))
+    return write_export(frame, output_name(season, week, season_type))
 
 
 def main(argv=None) -> int:
@@ -193,10 +222,14 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--season", type=int, required=True)
     parser.add_argument("--week", type=int, required=True)
+    parser.add_argument("--season-type", choices=("regular", "postseason"), default="regular",
+                        help="postseason scores every bowl and playoff game with known teams; --week is "
+                             "CFBD's postseason week (1)")
     parser.add_argument("--no-refresh", action="store_true",
                         help="skip refreshing the season being predicted to disk (tests and rehearsals only)")
     args = parser.parse_args(argv)
-    if args.week < of.FIRST_WEEK:
+    post = args.season_type == "postseason"
+    if not post and args.week < of.FIRST_WEEK:
         raise SystemExit(f"refusing: Week {args.week} is below the Week {of.FIRST_WEEK} floor "
                          "(in-season features are too thin before it — spec §4)")
 
@@ -213,6 +246,14 @@ def main(argv=None) -> int:
     cur = conn.cursor()
     cur.execute(of.QUERIES["games"], {"s": history_seasons + [args.season]})
     games = of.coerce({"games": pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])})["games"]
+    target_week = args.week
+    if post:
+        cur.execute(POSTSEASON_GAMES_SQL, {"s": [args.season]})
+        bowls = of.coerce({"games": pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])})["games"]
+        bowls = bowls[bowls["week"] == args.week]
+        games = postseason_as_next_week(games, bowls, args.season)
+        target_week = int(games.loc[games["season_type"] == "postseason", "week"].max())
+        print(f"postseason: {len(bowls)} games, scored as week {target_week} (after the last regular week)")
     games, fills = of.fill_missing_elo(games)
     for f in fills.itertuples():
         print(f"elo fill: game {f.game_id} {f.side} {f.team} = {f.elo:.0f} (postgame of game {f.source_game_id})")
@@ -225,11 +266,13 @@ def main(argv=None) -> int:
     t_frame = frame_for(inputs, training_seasons(args.season, TOTAL), lines, TOTAL)
     m_week = frame_for(inputs, [args.season], lines, MARGIN, completed=False)
     t_week = frame_for(inputs, [args.season], lines, TOTAL, completed=False)
-    m_week, t_week = m_week[m_week["week"] == args.week], t_week[t_week["week"] == args.week]
+    m_week, t_week = m_week[m_week["week"] == target_week], t_week[t_week["week"] == target_week]
     if m_week.empty:
         raise SystemExit(f"refusing: no unplayed FBS-vs-FBS games found for {args.season} Week {args.week}")
     scored = score_week(m_frame, t_frame, m_week, t_week)
-    path = write_week(scored, args.season, args.week)
+    if post:
+        scored["week"] = scored["id"].map(games.set_index("game_id")["cfbd_week"]).astype(int)
+    path = write_week(scored, args.season, args.week, args.season_type)
     spreads, totals = int(m_week["spread"].notna().sum()), int(m_week["market_total"].notna().sum())
     print(f"wrote {path.name}: {len(m_week)} games · margin fitted on {history_seasons[0]}–{history_seasons[-1]} · "
           f"total on {training_seasons(args.season, TOTAL)} · market spread on {spreads} · total on {totals}")
